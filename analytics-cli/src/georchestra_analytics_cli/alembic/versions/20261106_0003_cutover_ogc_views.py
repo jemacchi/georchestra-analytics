@@ -85,13 +85,15 @@ def _create_grain_view(name: str, store: str, bucket: str) -> None:
     )
 
 
-def _create_combined_view() -> None:
+def _create_combined_view(*, legacy: bool = False) -> None:
     selects = []
     for period, view, bucket in (
         ("hour", "ogc_summary_hourly", "bucket_hourly"),
         ("day", "ogc_summary_daily", "bucket_daily"),
         ("month", "ogc_summary_monthly", "bucket_monthly"),
     ):
+        if legacy:
+            view += "_legacy"
         selects.append(
             f"""
             SELECT '{period}' AS period, {bucket} AS bucket,
@@ -99,7 +101,140 @@ def _create_combined_view() -> None:
             FROM analytics.{view}
             """
         )
-    op.execute("CREATE VIEW analytics.ogc_summary AS " + " UNION ".join(selects))
+    op.execute(
+        "CREATE OR REPLACE VIEW analytics.ogc_summary AS " + " UNION ".join(selects)
+    )
+
+
+def _snapshot_grain_security() -> None:
+    op.execute(
+        """
+        CREATE TEMP TABLE ogc_grain_security ON COMMIT DROP AS
+        SELECT
+            relation.relname AS view_name,
+            relation.relowner AS owner_oid,
+            relation.relacl
+        FROM pg_class relation
+        JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+        WHERE namespace.nspname = 'analytics'
+          AND relation.relname IN (
+              'ogc_summary_hourly',
+              'ogc_summary_daily',
+              'ogc_summary_monthly'
+          )
+        """
+    )
+    op.execute(
+        """
+        CREATE TEMP TABLE ogc_grain_column_security ON COMMIT DROP AS
+        SELECT
+            relation.relname AS view_name,
+            relation.relowner AS owner_oid,
+            attribute.attname AS column_name,
+            attribute.attacl
+        FROM pg_class relation
+        JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+        JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+        WHERE namespace.nspname = 'analytics'
+          AND relation.relname IN (
+              'ogc_summary_hourly',
+              'ogc_summary_daily',
+              'ogc_summary_monthly'
+          )
+          AND attribute.attnum > 0
+          AND NOT attribute.attisdropped
+          AND attribute.attacl IS NOT NULL
+        """
+    )
+
+
+def _restore_grain_security() -> None:
+    op.execute(
+        """
+        DO $security$
+        DECLARE
+            saved record;
+            privilege record;
+            grantee_name text;
+        BEGIN
+            FOR saved IN SELECT * FROM ogc_grain_security LOOP
+                FOR privilege IN
+                    SELECT acl.*
+                    FROM aclexplode(saved.relacl) acl
+                    WHERE acl.grantee <> saved.owner_oid
+                LOOP
+                    grantee_name := CASE
+                        WHEN privilege.grantee = 0 THEN 'PUBLIC'
+                        ELSE quote_ident(pg_get_userbyid(privilege.grantee))
+                    END;
+                    EXECUTE format(
+                        'GRANT %s ON TABLE analytics.%I TO %s%s',
+                        privilege.privilege_type,
+                        saved.view_name,
+                        grantee_name,
+                        CASE WHEN privilege.is_grantable
+                            THEN ' WITH GRANT OPTION'
+                            ELSE ''
+                        END
+                    );
+                END LOOP;
+
+            END LOOP;
+        END
+        $security$
+        """
+    )
+    op.execute(
+        """
+        DO $column_security$
+        DECLARE
+            saved record;
+            privilege record;
+            grantee_name text;
+        BEGIN
+            FOR saved IN SELECT * FROM ogc_grain_column_security LOOP
+                FOR privilege IN
+                    SELECT acl.*
+                    FROM aclexplode(saved.attacl) acl
+                    WHERE acl.grantee <> saved.owner_oid
+                LOOP
+                    grantee_name := CASE
+                        WHEN privilege.grantee = 0 THEN 'PUBLIC'
+                        ELSE quote_ident(pg_get_userbyid(privilege.grantee))
+                    END;
+                    EXECUTE format(
+                        'GRANT %s (%I) ON TABLE analytics.%I TO %s%s',
+                        privilege.privilege_type,
+                        saved.column_name,
+                        saved.view_name,
+                        grantee_name,
+                        CASE WHEN privilege.is_grantable
+                            THEN ' WITH GRANT OPTION'
+                            ELSE ''
+                        END
+                    );
+                END LOOP;
+            END LOOP;
+        END
+        $column_security$
+        """
+    )
+    op.execute(
+        """
+        DO $owners$
+        DECLARE saved record;
+        BEGIN
+            FOR saved IN SELECT * FROM ogc_grain_security LOOP
+                EXECUTE format(
+                    'ALTER VIEW analytics.%I OWNER TO %I',
+                    saved.view_name,
+                    pg_get_userbyid(saved.owner_oid)
+                );
+            END LOOP;
+        END
+        $owners$
+        """
+    )
 
 
 def upgrade() -> None:
@@ -129,7 +264,7 @@ def upgrade() -> None:
         "ogc_summary_monthly", "ogc_summary_monthly_store", "bucket_monthly"
     )
 
-    op.execute("DROP VIEW analytics.ogc_summary")
+    _snapshot_grain_security()
     op.execute(
         "ALTER MATERIALIZED VIEW analytics.ogc_summary_monthly "
         "RENAME TO ogc_summary_monthly_legacy"
@@ -151,6 +286,7 @@ def upgrade() -> None:
         "ogc_summary_monthly", "ogc_summary_monthly_store", "bucket_monthly"
     )
     _create_combined_view()
+    _restore_grain_security()
 
     op.execute(
         """
@@ -206,7 +342,9 @@ def downgrade() -> None:
         $jobs$
     """
     )
-    op.execute("DROP VIEW analytics.ogc_summary")
+    # Redirect the existing view object before removing the persistent grain
+    # views. CREATE OR REPLACE preserves grants and downstream dependencies.
+    _create_combined_view(legacy=True)
     op.execute("DROP VIEW analytics.ogc_summary_monthly")
     op.execute("DROP VIEW analytics.ogc_summary_daily")
     op.execute("DROP VIEW analytics.ogc_summary_hourly")

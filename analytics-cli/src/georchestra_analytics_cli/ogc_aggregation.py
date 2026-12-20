@@ -65,6 +65,7 @@ def enqueue_ogc_buckets(
             FROM unnest(CAST(:timestamps AS timestamptz[])) AS input(ts)
             ON CONFLICT (bucket_hourly) DO UPDATE
                 SET queued_at = EXCLUDED.queued_at,
+                    attempts = 0,
                     last_error = NULL
         """
         ),

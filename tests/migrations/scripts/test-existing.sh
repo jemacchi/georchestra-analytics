@@ -85,6 +85,67 @@ installed=$(psql_in "$name" -Atc "SELECT extversion FROM pg_extension WHERE extn
 
 run_cli db bootstrap-existing --revision 0001
 run_cli db upgrade --revision 0002
+
+# Record the public SQL contract and add a downstream view plus explicit grants.
+# Revision 0003 must preserve all of them while changing the grain relations
+# from continuous aggregates to ordinary compatibility views.
+contract_before=$(psql_in "$name" -Atc "
+    SELECT string_agg(signature, E'\n' ORDER BY signature)
+    FROM (
+        SELECT relation.relname || ':' || string_agg(
+            attribute.attname || ':' ||
+            format_type(attribute.atttypid, attribute.atttypmod),
+            ',' ORDER BY attribute.attnum
+        ) AS signature
+        FROM pg_class relation
+        JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+        JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+        WHERE namespace.nspname = 'analytics'
+          AND relation.relname IN (
+              'ogc_summary',
+              'ogc_summary_hourly',
+              'ogc_summary_daily',
+              'ogc_summary_monthly'
+          )
+          AND attribute.attnum > 0
+          AND NOT attribute.attisdropped
+        GROUP BY relation.relname
+    ) contracts;
+")
+owners_before=$(psql_in "$name" -Atc "
+    SELECT string_agg(
+        relation.relname || ':' || pg_get_userbyid(relation.relowner),
+        ',' ORDER BY relation.relname
+    )
+    FROM pg_class relation
+    JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+    WHERE namespace.nspname = 'analytics'
+      AND relation.relname IN (
+          'ogc_summary',
+          'ogc_summary_hourly',
+          'ogc_summary_daily',
+          'ogc_summary_monthly'
+      );
+")
+psql_in "$name" -c "
+    CREATE ROLE analytics_fixture_reader NOLOGIN;
+    CREATE ROLE analytics_fixture_column_reader NOLOGIN;
+    GRANT USAGE ON SCHEMA analytics TO analytics_fixture_reader;
+    GRANT USAGE ON SCHEMA analytics TO analytics_fixture_column_reader;
+    GRANT SELECT ON
+        analytics.ogc_summary,
+        analytics.ogc_summary_hourly,
+        analytics.ogc_summary_daily,
+        analytics.ogc_summary_monthly
+    TO analytics_fixture_reader;
+    GRANT SELECT (nb_req) ON analytics.ogc_summary_hourly
+        TO analytics_fixture_column_reader;
+    CREATE VIEW analytics.ogc_summary_fixture_consumer AS
+        SELECT period, bucket, nb_req FROM analytics.ogc_summary;
+    GRANT SELECT ON analytics.ogc_summary_fixture_consumer
+        TO analytics_fixture_reader;
+" >/dev/null
+
 pending=$(psql_in "$name" -Atc "SELECT count(*) FROM analytics.ogc_aggregation_queue;")
 [ "$pending" -gt 0 ] || {
     echo "Revision 0002 did not queue recent raw OGC buckets" >&2
@@ -115,6 +176,92 @@ reconciled=$(psql_in "$name" -Atc "
 }
 run_cli legacy-ogc validate
 run_cli db upgrade --revision 0003
+
+contract_after=$(psql_in "$name" -Atc "
+    SELECT string_agg(signature, E'\n' ORDER BY signature)
+    FROM (
+        SELECT relation.relname || ':' || string_agg(
+            attribute.attname || ':' ||
+            format_type(attribute.atttypid, attribute.atttypmod),
+            ',' ORDER BY attribute.attnum
+        ) AS signature
+        FROM pg_class relation
+        JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+        JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
+        WHERE namespace.nspname = 'analytics'
+          AND relation.relname IN (
+              'ogc_summary',
+              'ogc_summary_hourly',
+              'ogc_summary_daily',
+              'ogc_summary_monthly'
+          )
+          AND attribute.attnum > 0
+          AND NOT attribute.attisdropped
+        GROUP BY relation.relname
+    ) contracts;
+")
+[ "$contract_before" = "$contract_after" ] || {
+    echo "Public OGC SQL contract changed during cutover" >&2
+    exit 1
+}
+owners_after=$(psql_in "$name" -Atc "
+    SELECT string_agg(
+        relation.relname || ':' || pg_get_userbyid(relation.relowner),
+        ',' ORDER BY relation.relname
+    )
+    FROM pg_class relation
+    JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+    WHERE namespace.nspname = 'analytics'
+      AND relation.relname IN (
+          'ogc_summary',
+          'ogc_summary_hourly',
+          'ogc_summary_daily',
+          'ogc_summary_monthly'
+      );
+")
+[ "$owners_before" = "$owners_after" ] || {
+    echo "Public OGC relation ownership changed during cutover" >&2
+    exit 1
+}
+compatibility=$(psql_in "$name" -Atc "
+    SELECT
+        has_table_privilege(
+            'analytics_fixture_reader', 'analytics.ogc_summary', 'SELECT'
+        ) || '|' ||
+        has_table_privilege(
+            'analytics_fixture_reader', 'analytics.ogc_summary_hourly', 'SELECT'
+        ) || '|' ||
+        has_table_privilege(
+            'analytics_fixture_reader', 'analytics.ogc_summary_daily', 'SELECT'
+        ) || '|' ||
+        has_table_privilege(
+            'analytics_fixture_reader', 'analytics.ogc_summary_monthly', 'SELECT'
+        ) || '|' ||
+        has_column_privilege(
+            'analytics_fixture_column_reader',
+            'analytics.ogc_summary_hourly',
+            'nb_req',
+            'SELECT'
+        ) || '|' ||
+        ((SELECT count(*) FROM analytics.ogc_summary_fixture_consumer) =
+         (SELECT count(*) FROM analytics.ogc_summary));
+")
+[ "$compatibility" = "true|true|true|true|true|true" ] || {
+    echo "Public OGC grants or downstream view changed during cutover: $compatibility" >&2
+    exit 1
+}
+psql_in "$name" -c "
+    SET ROLE analytics_fixture_reader;
+    SELECT count(*) FROM analytics.ogc_summary;
+    SELECT count(*) FROM analytics.ogc_summary_hourly;
+    SELECT count(*) FROM analytics.ogc_summary_daily;
+    SELECT count(*) FROM analytics.ogc_summary_monthly;
+    SELECT count(*) FROM analytics.ogc_summary_fixture_consumer;
+    RESET ROLE;
+    SET ROLE analytics_fixture_column_reader;
+    SELECT nb_req FROM analytics.ogc_summary_hourly LIMIT 1;
+    RESET ROLE;
+" >/dev/null
 
 after=$(psql_in "$name" -Atc "SELECT count(*) || '|' || min(ts) || '|' || max(ts) FROM analytics.access_logs;")
 [ "$before" = "$after" ] || {

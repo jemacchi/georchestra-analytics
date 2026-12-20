@@ -39,7 +39,9 @@ def test_enqueue_ogc_buckets_uses_only_ogc_records():
         "timestamps": [ogc_ts],
         "timezone": "America/Argentina/Buenos_Aires",
     }
-    assert "ON CONFLICT" in str(session.execute.call_args.args[0])
+    enqueue_sql = str(session.execute.call_args.args[0])
+    assert "ON CONFLICT" in enqueue_sql
+    assert "attempts = 0" in enqueue_sql
 
 
 def test_enqueue_ogc_buckets_skips_non_ogc_records():
