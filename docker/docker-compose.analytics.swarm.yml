@@ -1,0 +1,94 @@
+volumes:
+  # Preserve the historical volume names and paths during upgrades.
+  timescaledb_home_data:
+  timescaledb_home_log:
+
+services:
+  vector:
+    image: timberio/vector:0.54.0-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8686/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    volumes:
+      - ../config/analytics/vector.yml:/etc/vector/vector.yaml:ro
+    env_file:
+      - .envs-analytics
+    deploy:
+      replicas: ${SWARM_CONSUMER_REPLICAS:-0}
+      restart_policy:
+        condition: any
+
+  analytics-cli:
+    image: georchestra/analytics-cli:${ANALYTICS_CLI_VERSION:-2.2.0}
+    command: ["analytics-cli", "--config-file", "/etc/georchestra/analytics/cli.yaml", "buffer2db", "--cron", "5 0 * * *"]
+    env_file:
+      - .envs-analytics
+    volumes:
+      - ../analytics-cli/config/analytics_cli.yaml:/etc/georchestra/analytics/cli.yaml:ro
+    deploy:
+      replicas: ${SWARM_CONSUMER_REPLICAS:-0}
+      restart_policy:
+        condition: any
+
+  analytics-migrate:
+    image: georchestra/analytics-cli:${ANALYTICS_CLI_VERSION:-2.2.0}
+    command: ["analytics-cli", "--config-file", "/etc/georchestra/analytics/cli.yaml", "db", "upgrade"]
+    env_file:
+      - .envs-analytics
+    volumes:
+      - ../analytics-cli/config/analytics_cli.yaml:/etc/georchestra/analytics/cli.yaml:ro
+    deploy:
+      replicas: ${SWARM_MIGRATION_REPLICAS:-1}
+      restart_policy:
+        # The migration can be scheduled before PostgreSQL accepts connections.
+        # Alembic upgrades are idempotent, so retry only failed tasks.
+        condition: on-failure
+        delay: 5s
+        max_attempts: 20
+
+  analytics-revision-gate:
+    image: georchestra/analytics-cli:${ANALYTICS_CLI_VERSION:-2.2.0}
+    command:
+      - analytics-cli
+      - --config-file
+      - /etc/georchestra/analytics/cli.yaml
+      - db
+      - wait-revision
+      - --revision
+      - head
+      - --timeout
+      - "600"
+    env_file:
+      - .envs-analytics
+    volumes:
+      - ../analytics-cli/config/analytics_cli.yaml:/etc/georchestra/analytics/cli.yaml:ro
+    deploy:
+      replicas: ${SWARM_GATE_REPLICAS:-1}
+      restart_policy:
+        condition: none
+
+  timescaledb:
+    image: timescale/timescaledb-ha:pg18
+    ports:
+      - "${TSDB_PUBLISHED_PORT:-5433}:5432"
+    env_file:
+      - .envs-analytics
+    # docker stack does not expand variable references inside env_file values.
+    environment:
+      POSTGRES_DB: ${TSDB_NAME:-analytics}
+      POSTGRES_USER: ${TSDB_USER:-tsdb}
+      POSTGRES_PASSWORD: ${TSDB_PASSWORD:-password}
+    volumes:
+      - timescaledb_home_data:/home/postgres/pgdata
+      - timescaledb_home_log:/home/postgres/pg_log
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    deploy:
+      restart_policy:
+        condition: any

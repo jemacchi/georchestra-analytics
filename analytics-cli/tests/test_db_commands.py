@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, Mock
 
+import sqlalchemy as sa
 from alembic.config import Config as AlembicConfig
 from click.testing import CliRunner
 
@@ -185,6 +186,46 @@ def test_db_require_revision_rejects_pending_migration(monkeypatch):
 
     assert result.exit_code == 1
     assert "database revision mismatch" in result.output
+
+
+def test_db_wait_revision_retries_until_expected_revision(monkeypatch):
+    runner, _ = _runner(monkeypatch)
+    status = Mock(
+        side_effect=[
+            sa.exc.OperationalError("connect", {}, Exception("not ready")),
+            (("0002",), ("0003",)),
+            (("0003",), ("0003",)),
+        ]
+    )
+    monkeypatch.setattr(main, "_database_revision_status", status)
+    monkeypatch.setattr(main.time, "monotonic", Mock(side_effect=[0.0, 0.0, 1.0]))
+    sleep = Mock()
+    monkeypatch.setattr(main.time, "sleep", sleep)
+
+    result = runner.invoke(
+        main.cli, ["db", "wait-revision", "--timeout", "10", "--interval", "1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Database revision ready: 0003" in result.output
+    assert status.call_count == 3
+    assert sleep.call_args_list == [((1.0,),), ((1.0,),)]
+
+
+def test_db_wait_revision_times_out_with_last_status(monkeypatch):
+    runner, _ = _runner(monkeypatch)
+    monkeypatch.setattr(
+        main,
+        "_database_revision_status",
+        Mock(return_value=(("0002",), ("0003",))),
+    )
+    monkeypatch.setattr(main.time, "monotonic", Mock(side_effect=[0.0, 0.0]))
+
+    result = runner.invoke(main.cli, ["db", "wait-revision", "--timeout", "0"])
+
+    assert result.exit_code == 1
+    assert "timed out waiting for database revision" in result.output
+    assert "current=('0002',), expected=('0003',)" in result.output
 
 
 def test_db_downgrade_defaults_to_previous_revision(monkeypatch):

@@ -362,6 +362,47 @@ def require_revision(revision: str):
     click.echo(f"Database revision ready: {', '.join(current)}")
 
 
+@db.command("wait-revision")
+@click.option("--revision", default="head", show_default=True)
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0),
+    default=300.0,
+    show_default=True,
+    help="Maximum number of seconds to wait.",
+)
+@click.option(
+    "--interval",
+    type=click.FloatRange(min=0, min_open=True),
+    default=2.0,
+    show_default=True,
+    help="Seconds between revision checks.",
+)
+def wait_revision(revision: str, timeout: float, interval: float):
+    """Wait until the database reaches exactly the requested revision."""
+    deadline = time.monotonic() + timeout
+    last_status = "database is not reachable"
+
+    while True:
+        try:
+            current, expected = _database_revision_status(revision)
+            if current == expected:
+                click.echo(f"Database revision ready: {', '.join(current)}")
+                return
+            last_status = (
+                f"current={current or ('unversioned',)}, expected={expected}"
+            )
+        except sa.exc.SQLAlchemyError as exc:
+            last_status = f"database is not reachable: {exc.__class__.__name__}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise click.ClickException(
+                f"timed out waiting for database revision: {last_status}"
+            )
+        time.sleep(min(interval, remaining))
+
+
 @db.command()
 @click.option(
     "--revision",
