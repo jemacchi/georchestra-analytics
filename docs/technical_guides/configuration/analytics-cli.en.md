@@ -78,6 +78,7 @@ The CLI relies on sub-commands:
 
 `fake2db`
 
-:   Generate fake log records and populate the timescaleDB database with them. 
-    Useful for testing purposes and when designing the dashboards.
+:   Generate fake log records and populate the timescaleDB database with them.
+    It also processes the queued OGC buckets before returning, so persistent
+    statistics are immediately available for testing dashboards.
     List the parameters with `analytics-cli fake2db --help`

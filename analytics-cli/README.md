@@ -94,7 +94,8 @@ analytics-cli --config-file /path/to/config.yaml aggregate-ogc --batch-size 100
 ```
 
 `file2db` and `fake2db` enqueue affected buckets through the same transactional
-write path. Their queue is processed by the next `buffer2db` or `aggregate-ogc` run.
+write path. `fake2db` drains its queued buckets before returning; `file2db` work is
+processed by the next `buffer2db` or `aggregate-ogc` run.
 The per-transaction limit defaults to:
 
 ```yaml

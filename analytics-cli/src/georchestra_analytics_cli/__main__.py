@@ -3,6 +3,7 @@ import pathlib
 import time
 from datetime import datetime, timedelta
 from logging.config import dictConfig
+from zoneinfo import ZoneInfo
 
 import click
 import sqlalchemy as sa
@@ -187,9 +188,8 @@ def fake2db(start: str = None, stop: str = None, last_n_hours: int = 1, rate: in
     :return:
     """
     global conf
-    import pytz
 
-    tz = pytz.timezone(conf.get_timezone())
+    tz = ZoneInfo(conf.get_timezone())
     with s.labels(command="fake2db").time():
         import dateutil.parser as date_parser
 
@@ -204,6 +204,7 @@ def fake2db(start: str = None, stop: str = None, last_n_hours: int = 1, rate: in
 
         log_processor = AccessLogProcessor()
         log_processor.fake_log_records(start_ts, stop_ts, int(rate))
+        _drain_ogc_queue()
 
         g.labels(command="fake2db").set_to_current_time()
 

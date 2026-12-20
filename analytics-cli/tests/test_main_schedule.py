@@ -42,6 +42,28 @@ class _CronConfig:
         return False
 
 
+def test_fake2db_drains_ogc_queue_after_generating_records(monkeypatch):
+    processor_factory = Mock()
+    drain = Mock(return_value=2)
+    monkeypatch.setattr(main, "conf", _CronConfig())
+    monkeypatch.setattr(main, "AccessLogProcessor", processor_factory)
+    monkeypatch.setattr(main, "_drain_ogc_queue", drain)
+
+    main.fake2db.callback(
+        "2026-01-01T10:00:00Z",
+        "2026-01-01T11:00:00Z",
+        1,
+        10,
+    )
+
+    processor_factory.return_value.fake_log_records.assert_called_once_with(
+        datetime(2026, 1, 1, 10, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, 11, tzinfo=timezone.utc),
+        10,
+    )
+    drain.assert_called_once_with()
+
+
 def test_buffer2db_cron_waits_and_recovers_after_failure(monkeypatch):
     process_buffer = Mock(side_effect=[RuntimeError("temporary failure"), None])
     processor_factory = Mock()
