@@ -116,17 +116,17 @@ analytics-cli --config-file /path/to/config.yaml db upgrade --revision 0003
 ```
 
 After cutover, the legacy jobs can be paused without deleting data and restored if
-rollback is needed:
+rollback is needed. Run these repository tools from the repository root:
 
 ```bash
-./scripts/disable-legacy-timescaledb.sh /path/to/config.yaml
-./scripts/enable-legacy-timescaledb.sh /path/to/config.yaml
+./tools/database-migrations/disable-legacy-timescaledb.sh /path/to/config.yaml
+./tools/database-migrations/enable-legacy-timescaledb.sh /path/to/config.yaml
 ```
 
 Permanent removal is deliberately separate and requires an exact confirmation:
 
 ```bash
-./scripts/drop-legacy-timescaledb.sh \
+./tools/database-migrations/drop-legacy-timescaledb.sh \
   /path/to/config.yaml DROP_LEGACY_OGC_AGGREGATES
 ```
 
