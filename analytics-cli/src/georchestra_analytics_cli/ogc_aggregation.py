@@ -75,6 +75,109 @@ def enqueue_ogc_buckets(
 def _recompute_hourly(
     connection: Connection, buckets: list[datetime], timezone_name: str
 ) -> None:
+    rebuilt_dimensions = ", ".join(
+        f"rebuilt.{column}" for column in DIMENSION_COLUMNS
+    )
+    existing_dimensions = ", ".join(
+        f"existing.{column}" for column in DIMENSION_COLUMNS
+    )
+    missing_history = connection.scalar(
+        text(
+            f"""
+            WITH candidate AS (
+                SELECT
+                    time_bucket(
+                        INTERVAL '1 hour', ts, :timezone
+                    ) AS bucket_hourly,
+                    app_id, app_name, user_name, org_name, request_method,
+                    status_code, server_address,
+                    request_details ->> 'workspaces' AS workspaces,
+                    request_details ->> 'layers' AS layers,
+                    request_details ->> 'service' AS service,
+                    request_details ->> 'request' AS request,
+                    request_details ->> 'tiled' AS tiled,
+                    request_details ->> 'is_download' AS is_download,
+                    request_details ->> 'download_format' AS download_format,
+                    request_details ->> 'user_agent_family' AS user_agent_family,
+                    request_details ->> 'referrer' AS referrer,
+                    count(id) AS nb_req,
+                    percentile_cont(0.5) WITHIN GROUP (
+                        ORDER BY response_time::double precision
+                    ) AS response_time_median,
+                    min(response_time::double precision) AS response_time_min,
+                    max(response_time::double precision) AS response_time_max
+                FROM analytics.access_logs
+                WHERE ts >= (
+                    SELECT min(bucket)
+                    FROM unnest(CAST(:buckets AS timestamptz[])) AS q(bucket)
+                )
+                  AND ts < (
+                    SELECT max(bucket) + INTERVAL '1 hour'
+                    FROM unnest(CAST(:buckets AS timestamptz[])) AS q(bucket)
+                )
+                  AND time_bucket(INTERVAL '1 hour', ts, :timezone)
+                      = ANY(CAST(:buckets AS timestamptz[]))
+                  AND request_details -> 'tags' @> '["ogc"]'
+                GROUP BY bucket_hourly, app_id, app_name, user_name, org_name,
+                    request_method, status_code, server_address,
+                    request_details ->> 'workspaces',
+                    request_details ->> 'layers',
+                    request_details ->> 'service',
+                    request_details ->> 'request',
+                    request_details ->> 'tiled',
+                    request_details ->> 'is_download',
+                    request_details ->> 'download_format',
+                    request_details ->> 'user_agent_family',
+                    request_details ->> 'referrer'
+            )
+            SELECT count(*)
+            FROM analytics.ogc_summary_hourly_store existing
+            WHERE existing.bucket_hourly
+                  = ANY(CAST(:buckets AS timestamptz[]))
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM candidate rebuilt
+                  WHERE rebuilt.bucket_hourly = existing.bucket_hourly
+                    AND ROW({rebuilt_dimensions}) IS NOT DISTINCT FROM
+                        ROW({existing_dimensions})
+                    AND (
+                        (
+                            rebuilt.nb_req > existing.nb_req
+                            AND (
+                                existing.response_time_min IS NULL
+                                OR rebuilt.response_time_min
+                                   <= existing.response_time_min
+                            )
+                            AND (
+                                existing.response_time_max IS NULL
+                                OR rebuilt.response_time_max
+                                   >= existing.response_time_max
+                            )
+                        )
+                        OR ROW(
+                            rebuilt.nb_req,
+                            rebuilt.response_time_median,
+                            rebuilt.response_time_min,
+                            rebuilt.response_time_max
+                        ) IS NOT DISTINCT FROM ROW(
+                            existing.nb_req,
+                            existing.response_time_median,
+                            existing.response_time_min,
+                            existing.response_time_max
+                        )
+                    )
+              )
+            """
+        ),
+        {"buckets": buckets, "timezone": timezone_name},
+    )
+    if missing_history:
+        raise RuntimeError(
+            "refusing to rebuild ogc_summary_hourly_store: "
+            "the access_logs retention window cannot preserve "
+            f"{missing_history} existing historical rows"
+        )
+
     connection.execute(
         text(
             """

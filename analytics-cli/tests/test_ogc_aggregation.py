@@ -100,6 +100,32 @@ def test_aggregate_recomputes_all_grains(monkeypatch):
     }
 
 
+def test_hourly_refuses_to_delete_history_when_raw_logs_are_incomplete():
+    bucket = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    connection = Mock()
+    connection.scalar.return_value = 2
+
+    with pytest.raises(
+        RuntimeError, match="cannot preserve 2 existing historical rows"
+    ):
+        ogc_aggregation._recompute_hourly(connection, [bucket], "UTC")
+
+    connection.execute.assert_not_called()
+
+
+def test_hourly_rebuilds_when_raw_logs_preserve_existing_history():
+    bucket = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    connection = Mock()
+    connection.scalar.return_value = 0
+
+    ogc_aggregation._recompute_hourly(connection, [bucket], "UTC")
+
+    assert connection.execute.call_count == 2
+    validation_sql = str(connection.scalar.call_args.args[0])
+    assert "FROM analytics.access_logs" in validation_sql
+    assert "rebuilt.nb_req > existing.nb_req" in validation_sql
+
+
 def test_rollup_refuses_to_delete_history_when_source_is_incomplete():
     hourly_bucket = datetime(2026, 1, 1, tzinfo=timezone.utc)
     daily_bucket = datetime(2026, 1, 1, tzinfo=timezone.utc)

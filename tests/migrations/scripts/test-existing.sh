@@ -204,6 +204,60 @@ restored=$(psql_in "$name" -Atc "
 run_cli db upgrade --revision 0003
 run_cli legacy-ogc validate
 
+# Simulate an hourly store that contains one request no longer available in
+# access_logs. Reprocessing must quarantine the bucket without reducing it.
+historical_hour=$(psql_in "$name" -Atc "
+    SELECT min(bucket_hourly) FROM analytics.ogc_summary_hourly_store;
+")
+[ -n "$historical_hour" ] || {
+    echo "Fixture has no hourly store bucket" >&2
+    exit 1
+}
+psql_in "$name" -c "
+    UPDATE analytics.ogc_summary_hourly_store
+    SET nb_req = nb_req + 1
+    WHERE ctid = (
+        SELECT ctid FROM analytics.ogc_summary_hourly_store
+        WHERE bucket_hourly = '$historical_hour'::timestamptz
+        LIMIT 1
+    );
+    INSERT INTO analytics.ogc_aggregation_queue (bucket_hourly)
+    VALUES ('$historical_hour'::timestamptz);
+" >/dev/null
+hourly_before=$(psql_in "$name" -Atc "
+    SELECT md5(string_agg(
+        to_jsonb(snapshot)::text, '' ORDER BY to_jsonb(snapshot)::text
+    ))
+    FROM (
+        SELECT * FROM analytics.ogc_summary_hourly_store
+        WHERE bucket_hourly = '$historical_hour'::timestamptz
+    ) snapshot;
+")
+run_cli aggregate-ogc --batch-size 1 >/dev/null 2>&1
+hourly_after=$(psql_in "$name" -Atc "
+    SELECT md5(string_agg(
+        to_jsonb(snapshot)::text, '' ORDER BY to_jsonb(snapshot)::text
+    ))
+    FROM (
+        SELECT * FROM analytics.ogc_summary_hourly_store
+        WHERE bucket_hourly = '$historical_hour'::timestamptz
+    ) snapshot;
+")
+[ "$hourly_before" = "$hourly_after" ] || {
+    echo "Hourly history changed after an unsafe partial rebuild" >&2
+    exit 1
+}
+hourly_failure=$(psql_in "$name" -Atc "
+    SELECT attempts = 3
+           AND last_error LIKE 'refusing to rebuild ogc_summary_hourly_store:%'
+    FROM analytics.ogc_aggregation_queue
+    WHERE bucket_hourly = '$historical_hour'::timestamptz;
+")
+[ "$hourly_failure" = "t" ] || {
+    echo "Unsafe hourly rebuild was not quarantined: $hourly_failure" >&2
+    exit 1
+}
+
 # Simulate an hourly retention gap and ensure a late bucket cannot replace a
 # complete daily/monthly row with a partial rollup.
 rollup_case=$(psql_in "$name" -Atc "
@@ -214,6 +268,11 @@ rollup_case=$(psql_in "$name" -Atc "
             ) AS bucket_daily,
             bucket_hourly
         FROM analytics.ogc_summary_hourly_store
+        WHERE time_bucket(
+            INTERVAL '1 month', bucket_hourly, 'Europe/Paris'
+        ) <> time_bucket(
+            INTERVAL '1 month', '$historical_hour'::timestamptz, 'Europe/Paris'
+        )
     )
     SELECT bucket_daily || '|' || min(bucket_hourly) || '|' || max(bucket_hourly)
     FROM hourly
@@ -235,7 +294,8 @@ safe_hour=$(psql_in "$name" -Atc "
     WHERE time_bucket(INTERVAL '1 month', bucket_hourly, 'Europe/Paris')
           <> time_bucket(
               INTERVAL '1 month', '$affected_day'::timestamptz, 'Europe/Paris'
-          );
+          )
+      AND bucket_hourly <> '$historical_hour'::timestamptz;
 ")
 [ -n "$safe_hour" ] || {
     echo "Fixture has no independent healthy bucket" >&2
