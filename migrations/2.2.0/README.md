@@ -81,6 +81,9 @@ the TimescaleDB extension to the validated version, and then let
 
 ## Helm deployment
 
+The Analytics chart is maintained in the shared
+[geOrchestra Helm charts repository](https://github.com/georchestra/helm-charts/tree/main/analytics).
+
 New installations run Alembic automatically through the Helm migration Job.
 When adopting Alembic on an existing installation, enable the baseline step for
 the first deployment:

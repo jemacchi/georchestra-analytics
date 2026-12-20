@@ -1,4 +1,4 @@
-.PHONY: test-unit migration-fixtures verify-migration-fixtures test-helm-k3d \
+.PHONY: test-unit migration-fixtures verify-migration-fixtures \
 	test-migrations-fresh test-migrations-existing \
 	test-migrations-timescaledb-upgrade test-docker-compose test-migrations-all
 
@@ -27,6 +27,3 @@ test-docker-compose:
 
 test-migrations-all: verify-migration-fixtures test-docker-compose test-migrations-fresh \
 	test-migrations-existing test-migrations-timescaledb-upgrade
-
-test-helm-k3d:
-	./tests/kubernetes/test-helm-lifecycle.sh
