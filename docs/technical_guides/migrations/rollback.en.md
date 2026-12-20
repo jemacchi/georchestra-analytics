@@ -21,3 +21,9 @@ Rollback is intentionally refused after permanent legacy removal because the
 continuous aggregates and their historical materialization no longer exist.
 Persistent stores and `analytics.access_logs` are not removed by the `0003`
 downgrade.
+
+Downgrading further from `0002` to `0001` removes the persistent stores and is
+therefore allowed only when the aggregation queue is empty and every hourly,
+daily and monthly store row exactly matches its legacy continuous aggregate.
+The migration refuses the downgrade if persistent history cannot be recovered
+from the legacy aggregates. Do not bypass this check with `stamp`.

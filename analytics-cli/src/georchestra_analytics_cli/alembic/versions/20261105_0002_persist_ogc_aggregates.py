@@ -280,6 +280,23 @@ def downgrade() -> None:
         "SELECT pg_advisory_xact_lock(hashtext("
         "'georchestra.analytics.ogc_aggregation'))"
     )
+    op.execute("""
+        DO $downgrade_preflight$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM analytics.ogc_aggregation_queue) THEN
+                RAISE EXCEPTION
+                    'Downgrade to 0001 refused: OGC aggregation queue is not empty';
+            END IF;
+        END
+        $downgrade_preflight$
+    """)
+    _validate_store(
+        "ogc_summary_hourly", "ogc_summary_hourly_store", "bucket_hourly"
+    )
+    _validate_store("ogc_summary_daily", "ogc_summary_daily_store", "bucket_daily")
+    _validate_store(
+        "ogc_summary_monthly", "ogc_summary_monthly_store", "bucket_monthly"
+    )
     op.execute("DROP TABLE IF EXISTS analytics.ogc_aggregation_queue")
     op.execute("DROP TABLE IF EXISTS analytics.ogc_aggregation_state")
     op.execute("DROP TABLE IF EXISTS analytics.ogc_summary_monthly_store")

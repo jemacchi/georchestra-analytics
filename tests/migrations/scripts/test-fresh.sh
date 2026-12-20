@@ -34,6 +34,20 @@ state=$(psql_in "$name" -Atc "
     exit 1
 }
 
+# Empty persistent stores are exactly recoverable from the empty legacy
+# aggregates, so a fresh installation may still downgrade through 0002.
+run_cli db downgrade --revision 0001
+safe_downgrade=$(psql_in "$name" -Atc "
+    SELECT
+        (SELECT version_num FROM analytics.alembic_version) || '|' ||
+        (to_regclass('analytics.ogc_summary_hourly_store') IS NULL);
+")
+[ "$safe_downgrade" = "0001|true" ] || {
+    echo "Unexpected safe downgrade state: $safe_downgrade" >&2
+    exit 1
+}
+run_cli db upgrade
+
 # During the Europe/Paris autumn transition, the repeated local hour maps to
 # two distinct timestamptz buckets and both remain inside the SQL prefilter.
 dst_fallback=$(psql_in "$name" -Atc "
@@ -94,6 +108,22 @@ dst_aggregated=$(psql_in "$name" -Atc "
 ")
 [ "$dst_aggregated" = "2|2" ] || {
     echo "DST fallback requests were lost during aggregation: $dst_aggregated" >&2
+    exit 1
+}
+
+# The persistent stores now contain data that the legacy aggregates have not
+# materialized. Downgrade must preserve both the stores and revision 0003.
+if run_cli db downgrade --revision 0001 >/dev/null 2>&1; then
+    echo "Unsafe downgrade to revision 0001 unexpectedly succeeded" >&2
+    exit 1
+fi
+protected_state=$(psql_in "$name" -Atc "
+    SELECT
+        (SELECT version_num FROM analytics.alembic_version) || '|' ||
+        (SELECT sum(nb_req) FROM analytics.ogc_summary_hourly_store);
+")
+[ "$protected_state" = "0003|2" ] || {
+    echo "Unsafe downgrade changed persistent history: $protected_state" >&2
     exit 1
 }
 
